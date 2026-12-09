@@ -1,0 +1,53 @@
+# Windows / WSL download markers (Zone.Identifier alternate data streams)
+*:Zone.Identifier
+*Zone.Identifier
+*Zone.Identifier*
+*.Identifier
+*.identifier
+
+# Secrets and local config
+.env
+.env.*
+*.pem
+*.key
+.aws/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# Node / frontend
+node_modules/
+frontend/dist/
+.vite/
+npm-debug.log*
+yarn-error.log*
+.npm/
+
+# Build and deploy artifacts
+*.tgz
+*.tar.gz
+*.zip
+.aws-sam/
+cdk.out/
+
+# Logs and coverage
+*.log
+coverage/
+.coverage
+htmlcov/
+
+# Editors and OS
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+desktop.ini

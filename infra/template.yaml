@@ -1,0 +1,139 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: CrowdCompass - EC2 app, DynamoDB, Lambda, SNS, S3, CloudWatch, VPC, IAM
+Parameters:
+  ArtifactBucket: {Type: String}
+  AppKey: {Type: String}
+  FnKey: {Type: String}
+  AlertEmail: {Type: String, Default: ""}
+  InstanceType: {Type: String, Default: t3.small}
+  AllowedCidr: {Type: String, Default: 0.0.0.0/0}
+  AmiId: {Type: "AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>", Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}
+Conditions:
+  HasEmail: !Not [!Equals [!Ref AlertEmail, ""]]
+Resources:
+  Vpc: {Type: AWS::EC2::VPC, Properties: {CidrBlock: 10.20.0.0/16, EnableDnsSupport: true, EnableDnsHostnames: true}}
+  Igw: {Type: AWS::EC2::InternetGateway}
+  IgwAttach: {Type: AWS::EC2::VPCGatewayAttachment, Properties: {VpcId: !Ref Vpc, InternetGatewayId: !Ref Igw}}
+  Subnet: {Type: AWS::EC2::Subnet, Properties: {VpcId: !Ref Vpc, CidrBlock: 10.20.1.0/24, MapPublicIpOnLaunch: true, AvailabilityZone: !Select [0, !GetAZs ""]}}
+  Rt: {Type: AWS::EC2::RouteTable, Properties: {VpcId: !Ref Vpc}}
+  DefaultRoute: {Type: AWS::EC2::Route, DependsOn: IgwAttach, Properties: {RouteTableId: !Ref Rt, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref Igw}}
+  RtAssoc: {Type: AWS::EC2::SubnetRouteTableAssociation, Properties: {SubnetId: !Ref Subnet, RouteTableId: !Ref Rt}}
+  DdbEndpoint: {Type: AWS::EC2::VPCEndpoint, Properties: {VpcId: !Ref Vpc, ServiceName: !Sub "com.amazonaws.${AWS::Region}.dynamodb", RouteTableIds: [!Ref Rt]}}
+  S3Endpoint: {Type: AWS::EC2::VPCEndpoint, Properties: {VpcId: !Ref Vpc, ServiceName: !Sub "com.amazonaws.${AWS::Region}.s3", RouteTableIds: [!Ref Rt]}}
+  Sg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: CrowdCompass web
+      VpcId: !Ref Vpc
+      SecurityGroupIngress: [{IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: !Ref AllowedCidr}]
+  Table:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: pk, AttributeType: S}, {AttributeName: sk, AttributeType: S}]
+      KeySchema: [{AttributeName: pk, KeyType: HASH}, {AttributeName: sk, KeyType: RANGE}]
+      StreamSpecification: {StreamViewType: NEW_IMAGE}
+      PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: true}
+      SSESpecification: {SSEEnabled: true}
+  Reports:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration: {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+      BucketEncryption: {ServerSideEncryptionConfiguration: [{ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}}]}
+  Topic: {Type: AWS::SNS::Topic}
+  AlertSub: {Type: AWS::SNS::Subscription, Condition: HasEmail, Properties: {TopicArn: !Ref Topic, Protocol: email, Endpoint: !Ref AlertEmail}}
+  FnLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-evaluator", RetentionInDays: 30}}
+  AppLogs: {Type: AWS::Logs::LogGroup, Properties: {LogGroupName: !Sub "/${AWS::StackName}/app", RetentionInDays: 30}}
+  FnRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument: {Version: "2012-10-17", Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: "sts:AssumeRole"}]}
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/service-role/AWSLambdaDynamoDBExecutionRole]
+      Policies:
+        - PolicyName: evaluator
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Effect: Allow, Action: ["dynamodb:GetItem", "dynamodb:Query", "dynamodb:PutItem", "dynamodb:UpdateItem"], Resource: !GetAtt Table.Arn}
+              - {Effect: Allow, Action: "sns:Publish", Resource: !Ref Topic}
+  Fn:
+    Type: AWS::Lambda::Function
+    DependsOn: FnLogs
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-evaluator"
+      Runtime: python3.12
+      Handler: handler.handler
+      Role: !GetAtt FnRole.Arn
+      Timeout: 15
+      Code: {S3Bucket: !Ref ArtifactBucket, S3Key: !Ref FnKey}
+      Environment: {Variables: {TABLE: !Ref Table, TOPIC_ARN: !Ref Topic}}
+  Stream:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      FunctionName: !Ref Fn
+      EventSourceArn: !GetAtt Table.StreamArn
+      StartingPosition: LATEST
+      BatchSize: 10
+      MaximumRetryAttempts: 2
+      FilterCriteria: {Filters: [{Pattern: '{"dynamodb":{"Keys":{"sk":{"S":[{"prefix":"UPD#"}]}}}}'}]}
+  FnErrors:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Threshold evaluator is failing
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref Fn}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref Topic]
+  HostRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument: {Version: "2012-10-17", Statement: [{Effect: Allow, Principal: {Service: ec2.amazonaws.com}, Action: "sts:AssumeRole"}]}
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore]
+      Policies:
+        - PolicyName: app
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Effect: Allow, Action: ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query", "dynamodb:UpdateItem"], Resource: !GetAtt Table.Arn}
+              - {Effect: Allow, Action: ["s3:PutObject", "s3:GetObject"], Resource: !Sub "${Reports.Arn}/*"}
+              - {Effect: Allow, Action: "s3:GetObject", Resource: !Sub "arn:aws:s3:::${ArtifactBucket}/${AppKey}"}
+              - {Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${AppLogs.Arn}:*"}
+  HostProfile: {Type: AWS::IAM::InstanceProfile, Properties: {Roles: [!Ref HostRole]}}
+  Host:
+    Type: AWS::EC2::Instance
+    DependsOn: DefaultRoute
+    Properties:
+      ImageId: !Ref AmiId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref HostProfile
+      SubnetId: !Ref Subnet
+      SecurityGroupIds: [!Ref Sg]
+      MetadataOptions: {HttpTokens: required, HttpPutResponseHopLimit: 2}
+      UserDataReplaceOnChange: true
+      Tags: [{Key: Name, Value: crowdcompass}]
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/sh
+          set -eu
+          dnf install -y docker
+          systemctl enable --now docker
+          mkdir -p /opt/cc && cd /opt/cc
+          aws s3 cp s3://${ArtifactBucket}/${AppKey} app.tgz --region ${AWS::Region}
+          tar xzf app.tgz
+          docker build -t crowdcompass .
+          umask 077
+          printf 'JWT_SECRET=%s\nADMIN_PASSWORD=%s\n' "$(openssl rand -hex 32)" "$(openssl rand -hex 8)" > .env
+          docker run -d --restart always --name cc -p 80:8000 --env-file .env \
+            -e AWS_REGION=${AWS::Region} -e TABLE=${Table} -e BUCKET=${Reports} \
+            --log-driver awslogs --log-opt awslogs-region=${AWS::Region} --log-opt awslogs-group=${AppLogs} crowdcompass
+Outputs:
+  Url: {Value: !Sub "http://${Host.PublicDnsName}"}
+  AdminPasswordCommand: {Value: !Sub "aws ssm start-session --region ${AWS::Region} --target ${Host} (then: sudo grep ADMIN_PASSWORD /opt/cc/.env)"}
+  ReportsBucket: {Value: !Ref Reports}
+  AlertTopic: {Value: !Ref Topic}
