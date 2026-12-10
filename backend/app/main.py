@@ -23,14 +23,19 @@ SAMPLE = [("Main Gate", "gate", 300, 30), ("North Gate", "gate", 200, 25), ("Foo
           ("Food Counter 2", "food", 60, 25), ("Help Desk", "help", 30, 10), ("Auditorium Lobby", "stage", 400, 60)]
 
 
+ROLE = Literal["volunteer", "organizer", "admin"]
+
 class Login(BaseModel):
     username: str
     password: str
+    role: ROLE | None = None
 
 
-class NewUser(Login):
-    password: str = Field(min_length=8)
-    role: Literal["volunteer", "organizer", "admin"] = "volunteer"
+class SignUp(BaseModel):
+    username: str = Field(min_length=3, max_length=30, pattern=r"^[A-Za-z0-9_.-]+$")
+    password: str = Field(min_length=8, max_length=100)
+    role: ROLE = "volunteer"
+    code: str = Field("", max_length=40)
 
 
 class NewEvent(BaseModel):
@@ -69,11 +74,67 @@ def user(authorization: str = Header("")):
         raise HTTPException(401, "Please sign in again")
 
 
+FAILS = defaultdict(list)  # key -> times of recent failed attempts
+CODES = {"pk": "CONFIG", "sk": "codes"}
+
+
+def guard(key):
+    now = time.time()
+    FAILS[key] = [t for t in FAILS[key] if now - t < 300]
+    if len(FAILS[key]) >= 8:
+        raise HTTPException(429, "Too many tries. Please wait 5 minutes.")
+
+
+def miss(key):
+    FAILS[key].append(time.time())
+
+
 def staff(u=Depends(user)):
     if u["role"] not in ("organizer", "admin"):
         raise HTTPException(403, "Organizer access required")
     return u
 
+
+def admin(u=Depends(user)):
+    if u["role"] != "admin":
+        raise HTTPException(403, "Admin access required")
+    return u
+
+
+def new_code():
+    h = secrets.token_hex(6).upper()
+    return "-".join(h[i:i + 4] for i in range(0, 12, 4))
+
+
+def squash(s):
+    return "".join(c for c in s if c.isalnum()).upper()
+
+
+def access_codes():
+    it = T.get_item(Key=CODES).get("Item")
+    if not it:
+        try:
+            T.put_item(Item={**CODES, "organizer": new_code(), "admin": new_code()}, ConditionExpression="attribute_not_exists(pk)")
+        except T.meta.client.exceptions.ConditionalCheckFailedException:
+            pass
+        it = T.get_item(Key=CODES)["Item"]
+    return it
+
+
+def session(it):
+    tok = jwt.encode({"sub": it["sk"], "role": it["role"], "exp": int(time.time()) + 43200}, SECRET, "HS256")
+    return {"token": tok, "username": it["sk"], "role": it["role"]}
+
+
+def qall(**kw):
+    """Query that follows DynamoDB pagination."""
+    items = []
+    while True:
+        r = T.query(**kw)
+        items += r["Items"]
+        if "LastEvaluatedKey" not in r:
+            return items
+        kw["ExclusiveStartKey"] = r["LastEvaluatedKey"]
 
 @app.on_event("startup")
 def boot():
@@ -81,8 +142,9 @@ def boot():
     if pw:
         try:
             T.put_item(Item={"pk": "USER", "sk": "admin", "role": "admin", "pw": hp(pw)}, ConditionExpression="attribute_not_exists(pk)")
-        except Exception:
+        except T.meta.client.exceptions.ConditionalCheckFailedException:
             pass  # admin already exists
+    access_codes()
 
 
 @app.get("/api/health")
@@ -92,11 +154,45 @@ def health():
 
 @app.post("/api/login")
 def login(b: Login):
-    it = T.get_item(Key={"pk": "USER", "sk": b.username.strip().lower()}).get("Item")
-    if not it or not secrets.compare_digest(hp(b.password, it["pw"].split("$")[0]), it["pw"]):
+    name = b.username.strip().lower()
+    guard(name)
+    it = T.get_item(Key={"pk": "USER", "sk": name}).get("Item")
+    if not it or not secrets.compare_digest(hp(b.password, it["pw"].split("$")[0]).encode(), it["pw"].encode()):
+        miss(name)
         raise HTTPException(401, "Invalid username or password")
-    tok = jwt.encode({"sub": it["sk"], "role": it["role"], "exp": int(time.time()) + 43200}, SECRET, "HS256")
-    return {"token": tok, "username": it["sk"], "role": it["role"]}
+    if b.role and b.role != it["role"]:
+        raise HTTPException(403, f"This is a {it['role']} account. Choose “{it['role'].title()}” to sign in.")
+    return session(it)
+
+
+@app.post("/api/signup")
+def signup(b: SignUp):
+    if b.role != "volunteer":
+        guard("signup-code")
+        if not secrets.compare_digest(squash(b.code).encode(), squash(access_codes()[b.role]).encode()):
+            miss("signup-code")
+            raise HTTPException(403, f"That access code is not valid for {b.role} accounts")
+    it = {"pk": "USER", "sk": b.username.lower(), "role": b.role, "pw": hp(b.password)}
+    try:
+        T.put_item(Item=it, ConditionExpression="attribute_not_exists(pk)")
+    except T.meta.client.exceptions.ConditionalCheckFailedException:
+        raise HTTPException(409, "That username is taken")
+    return session(it)
+
+
+@app.get("/api/team")
+def team(u=Depends(admin)):
+    c = access_codes()
+    users = qall(KeyConditionExpression=Key("pk").eq("USER"))
+    return {"users": sorted(({"username": x["sk"], "role": x["role"]} for x in users), key=lambda x: (x["role"], x["username"])),
+            "codes": {"organizer": c["organizer"], "admin": c["admin"]}}
+
+
+@app.post("/api/team/codes/{role}")
+def rotate_code(role: Literal["organizer", "admin"], u=Depends(admin)):
+    access_codes()
+    T.update_item(Key=CODES, UpdateExpression="SET #r=:c", ExpressionAttributeNames={"#r": role}, ExpressionAttributeValues={":c": new_code()})
+    return team(u)
 
 
 @app.post("/api/users")
@@ -133,7 +229,15 @@ def new_event(b: NewEvent, u=Depends(staff)):
 
 @app.post("/api/events/{eid}/areas")
 def new_area(eid: str, b: NewArea, u=Depends(staff)):
+    if "Item" not in T.get_item(Key={"pk": "EVENTS", "sk": eid}):
+        raise HTTPException(404, "Event not found")
     return {"id": add_area(eid, b)}
+
+
+@app.delete("/api/events/{eid}/areas/{aid}")
+def del_area(eid: str, aid: str, u=Depends(staff)):
+    T.delete_item(Key={"pk": f"EVENT#{eid}", "sk": f"AREA#{aid}"})
+    return {"ok": True}
 
 
 def view(eid):
@@ -147,6 +251,12 @@ def view(eid):
 @app.get("/api/events/{eid}/status")
 def status(eid: str, u=Depends(user)):
     return view(eid)
+
+@app.get("/api/areas/{aid}/history")
+def history(aid: str, u=Depends(user)):
+    q = Key("pk").eq(f"AREA#{aid}") & Key("sk").begins_with("UPD#")
+    rows = T.query(KeyConditionExpression=q, ScanIndexForward=False, Limit=30)["Items"]
+    return clean(list(reversed(rows)))
 
 
 @app.post("/api/areas/{aid}/updates")
@@ -176,7 +286,7 @@ def alerts(eid: str, u=Depends(user)):
 def report(eid: str, save: bool = False, u=Depends(staff)):
     hours, rows = defaultdict(int), []
     for a in view(eid):
-        ups = clean(T.query(KeyConditionExpression=Key("pk").eq(f"AREA#{a['id']}"))["Items"])
+        ups = clean(qall(KeyConditionExpression=Key("pk").eq(f"AREA#{a['id']}")))
         scores = [sc.score(x["q"], x["occ"], a["q_thr"], a["cap"]) for x in ups]
         for x, s in zip(ups, scores):
             h = x["sk"][4:17]  # UPD#YYYY-MM-DDTHH (UTC)

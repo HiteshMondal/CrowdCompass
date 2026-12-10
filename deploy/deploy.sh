@@ -3,7 +3,7 @@
 # Optional env: STACK (default crowdcompass), ALERT_EMAIL, AWS_REGION, ALLOWED_CIDR, INSTANCE_TYPE
 set -eu
 cd "$(dirname "$0")/.."
-command -v aws >/dev/null 2>&1 || { echo "Install the AWS CLI first." >&2; exit 1; }
+for t in aws tar python3; do command -v "$t" >/dev/null 2>&1 || { echo "Install $t first." >&2; exit 1; }; done
 STACK=${STACK:-crowdcompass}
 REGION=${AWS_REGION:-${AWS_DEFAULT_REGION:-$(aws configure get region 2>/dev/null || true)}}
 [ -n "$REGION" ] || { echo "Set AWS_REGION (e.g. export AWS_REGION=us-east-1)." >&2; exit 1; }

@@ -11,6 +11,8 @@ say() { printf '\n==> %s\n' "$*"; }
 die() { printf '\nERROR: %s\n' "$*" >&2; exit 1; }
 has() { command -v "$1" >/dev/null 2>&1; }
 
+PATH="$PATH:/usr/local/bin:$HOME/.local/bin"; export PATH
+
 [ -f deploy/deploy.sh ] || die "Put run.sh in the project folder (next to deploy/)."
 
 SUDO=""
@@ -19,7 +21,8 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 install_pkgs() {
-  if has apt-get; then $SUDO apt-get update && $SUDO apt-get install -y "$@"
+  [ "$(id -u)" -eq 0 ] || [ -n "$SUDO" ] || die "Missing: $*. Install them, or run as root / with sudo available."
+  if has apt-get; then $SUDO apt-get update && $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y "$@"
   elif has dnf; then $SUDO dnf install -y "$@"
   elif has yum; then $SUDO yum install -y "$@"
   elif has pacman; then $SUDO pacman -S --needed --noconfirm "$@"
@@ -43,6 +46,11 @@ if ! has aws; then
   say "Installing the AWS CLI"
   if has apk; then install_pkgs aws-cli
   else
+    case $(uname -m) in
+      x86_64|aarch64) ;;
+      *) die "No official AWS CLI installer for $(uname -m). Install AWS CLI v2 yourself, then run this again." ;;
+    esac
+    [ "$(id -u)" -eq 0 ] || [ -n "$SUDO" ] || die "Installing the AWS CLI needs root. Use sudo or install it yourself."
     TMP=$(mktemp -d)
     curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-$(uname -m).zip" -o "$TMP/cli.zip"
     unzip -q "$TMP/cli.zip" -d "$TMP"
@@ -148,6 +156,11 @@ u.urlopen(u.Request(os.environ["URL"] + "/api/login", body, {"Content-Type": "ap
   then LOGIN="tested, works"; else LOGIN="FAILED, run this script again"; fi
 fi
 
+CODES=$(aws dynamodb get-item --table-name "$TABLE" --key '{"pk":{"S":"CONFIG"},"sk":{"S":"codes"}}' \
+  --query 'Item.[organizer.S,admin.S]' --output text 2>/dev/null || true)
+ORG_CODE=$(printf '%s' "$CODES" | cut -f1); ADM_CODE=$(printf '%s' "$CODES" | cut -f2)
+case $ORG_CODE in ""|None) ORG_CODE="see the Team tab after you sign in"; ADM_CODE="$ORG_CODE" ;; esac
+
 ALERTS="off (no email given)"
 if [ -n "$EMAIL" ]; then
   SUB=$(aws sns list-subscriptions-by-topic --topic-arn "$TOPIC" --query "Subscriptions[?Endpoint=='$EMAIL'].SubscriptionArn" --output text 2>/dev/null || true)
@@ -168,7 +181,8 @@ cat <<INFO
   Password:       $PW   (login $LOGIN)
   Password file:  $PWFILE
   Alerts:         $ALERTS
-
+  Sign-up codes:  organizer  $ORG_CODE
+                  admin      $ADM_CODE
   Region:         $REGION
   Account:        $ACCOUNT
   Stack:          $STACK
