@@ -3,6 +3,7 @@ from collections import defaultdict
 from typing import Literal
 
 import boto3, jwt
+from botocore.config import Config
 from boto3.dynamodb.conditions import Key
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.staticfiles import StaticFiles
@@ -12,7 +13,8 @@ from . import scoring as sc
 
 REGION = os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or "us-east-1"
 T = boto3.resource("dynamodb", region_name=REGION).Table(os.environ["TABLE"])
-S3 = boto3.client("s3", region_name=REGION)
+S3 = boto3.client("s3", region_name=REGION, endpoint_url=f"https://s3.{REGION}.amazonaws.com",
+                  config=Config(signature_version="s3v4", s3={"addressing_style": "virtual"}))
 SECRET = os.environ["JWT_SECRET"]
 app = FastAPI(title="CrowdCompass", docs_url="/api/docs", openapi_url="/api/openapi.json")
 

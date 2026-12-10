@@ -105,6 +105,26 @@ Resources:
               - {Effect: Allow, Action: "s3:GetObject", Resource: !Sub "arn:aws:s3:::${ArtifactBucket}/${AppKey}"}
               - {Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !Sub "${AppLogs.Arn}:*"}
   HostProfile: {Type: AWS::IAM::InstanceProfile, Properties: {Roles: [!Ref HostRole]}}
+  HostTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        MetadataOptions: {HttpTokens: required, HttpPutResponseHopLimit: 2}
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/sh
+            set -eu
+            dnf install -y docker
+            systemctl enable --now docker
+            mkdir -p /opt/cc && cd /opt/cc
+            aws s3 cp s3://${ArtifactBucket}/${AppKey} app.tgz --region ${AWS::Region}
+            tar xzf app.tgz
+            docker build -t crowdcompass .
+            umask 077
+            printf 'JWT_SECRET=%s\nADMIN_PASSWORD=%s\n' "$(openssl rand -hex 32)" "$(openssl rand -hex 8)" > .env
+            docker run -d --restart always --name cc -p 80:8000 --env-file .env \
+              -e AWS_REGION=${AWS::Region} -e TABLE=${Table} -e BUCKET=${Reports} \
+              --log-driver awslogs --log-opt awslogs-region=${AWS::Region} --log-opt awslogs-group=${AppLogs} crowdcompass
   Host:
     Type: AWS::EC2::Instance
     DependsOn: DefaultRoute
@@ -114,24 +134,8 @@ Resources:
       IamInstanceProfile: !Ref HostProfile
       SubnetId: !Ref Subnet
       SecurityGroupIds: [!Ref Sg]
-      MetadataOptions: {HttpTokens: required, HttpPutResponseHopLimit: 2}
-      UserDataReplaceOnChange: true
       Tags: [{Key: Name, Value: crowdcompass}]
-      UserData:
-        Fn::Base64: !Sub |
-          #!/bin/sh
-          set -eu
-          dnf install -y docker
-          systemctl enable --now docker
-          mkdir -p /opt/cc && cd /opt/cc
-          aws s3 cp s3://${ArtifactBucket}/${AppKey} app.tgz --region ${AWS::Region}
-          tar xzf app.tgz
-          docker build -t crowdcompass .
-          umask 077
-          printf 'JWT_SECRET=%s\nADMIN_PASSWORD=%s\n' "$(openssl rand -hex 32)" "$(openssl rand -hex 8)" > .env
-          docker run -d --restart always --name cc -p 80:8000 --env-file .env \
-            -e AWS_REGION=${AWS::Region} -e TABLE=${Table} -e BUCKET=${Reports} \
-            --log-driver awslogs --log-opt awslogs-region=${AWS::Region} --log-opt awslogs-group=${AppLogs} crowdcompass
+      LaunchTemplate: {LaunchTemplateId: !Ref HostTemplate, Version: !GetAtt HostTemplate.LatestVersionNumber}
 Outputs:
   Url: {Value: !Sub "http://${Host.PublicDnsName}"}
   AdminPasswordCommand: {Value: !Sub "aws ssm start-session --region ${AWS::Region} --target ${Host} (then: sudo grep ADMIN_PASSWORD /opt/cc/.env)"}
