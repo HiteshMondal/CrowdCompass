@@ -196,7 +196,7 @@ def rotate_code(role: Literal["organizer", "admin"], u=Depends(admin)):
 
 
 @app.post("/api/users")
-def new_user(b: NewUser, u=Depends(staff)):
+def new_user(b: SignUp, u=Depends(staff)):
     if b.role != "volunteer" and u["role"] != "admin":
         raise HTTPException(403, "Only admins can create organizers or admins")
     try:

@@ -136,3 +136,12 @@ nav button.on{box-shadow:inset 0 -2px 0 var(--acc)}
 @media(max-width:860px){.auth{grid-template-columns:1fr;gap:24px}.feat{display:none}.compass{width:96px;height:96px}.compass b{font-size:40px}}
 @media(max-width:560px){.role small{display:none}.who em{display:none}}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}.area{transform:none!important}}
+.seg{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;gap:4px;padding:4px;border-radius:14px;background:rgba(255,255,255,.06);border:1px solid var(--line)}
+.seg button{background:none;box-shadow:none;color:var(--mute);padding:9px 10px;font-size:14px}
+.seg button:hover{transform:none;box-shadow:none;color:var(--ink)}
+.seg button.on{background:rgba(255,255,255,.13);color:var(--ink)}
+.help{padding:12px 14px;border-radius:14px;font-size:13.5px;line-height:1.55;background:rgba(139,155,255,.1);border:1px solid rgba(139,155,255,.35)}
+.help b{color:var(--ink)}
+.help code{padding:1px 6px;border-radius:6px;background:rgba(255,255,255,.1);font-size:12.5px}
+.swap{background:none;box-shadow:none;padding:0;border-radius:0;color:var(--acc);font-weight:500;text-decoration:underline}
+.swap:hover{transform:none;box-shadow:none}
