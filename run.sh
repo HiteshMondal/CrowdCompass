@@ -1,17 +1,23 @@
 #!/bin/sh
-# CrowdCompass: install tools, sign in to AWS, deploy, wait for the site and print everything you need.
+# CrowdCompass: install tools, sign in to AWS, check the code, deploy, wait for the site and print everything you need.
 # Run again any time to update. Usage: sh run.sh
-# Optional env: AWS_REGION, STACK, ALERT_EMAIL, ALLOWED_CIDR, INSTANCE_TYPE, ADMIN_PASSWORD
+# Optional env: AWS_REGION, STACK, ALERT_EMAIL, ALLOWED_CIDR, INSTANCE_TYPE, ADMIN_PASSWORD, NO_COLOR
 set -eu
 cd "$(dirname "$0")"
 export AWS_PAGER=""
 STACK=${STACK:-crowdcompass}
 
-say() { printf '\n==> %s\n' "$*"; }
-die() { printf '\nERROR: %s\n' "$*" >&2; exit 1; }
-has() { command -v "$1" >/dev/null 2>&1; }
+# Colours (off when piped, NO_COLOR is set, or TERM=dumb)
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-dumb}" != dumb ]; then
+  BOLD=$(printf '\033[1m'); DIM=$(printf '\033[2m'); RST=$(printf '\033[0m')
+  CYN=$(printf '\033[36m'); GRN=$(printf '\033[32m'); YEL=$(printf '\033[33m'); RED=$(printf '\033[31m')
+else
+  BOLD=""; DIM=""; RST=""; CYN=""; GRN=""; YEL=""; RED=""
+fi
 
-PATH="$PATH:/usr/local/bin:$HOME/.local/bin"; export PATH
+say() { printf '\n%s==>%s %s%s%s\n' "$CYN$BOLD" "$RST" "$BOLD" "$*" "$RST"; }
+die() { printf '\n%sERROR:%s %s\n' "$RED$BOLD" "$RST" "$*" >&2; exit 1; }
+has() { command -v "$1" >/dev/null 2>&1; }
 
 [ -f deploy/deploy.sh ] || die "Put run.sh in the project folder (next to deploy/)."
 
@@ -21,8 +27,7 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 install_pkgs() {
-  [ "$(id -u)" -eq 0 ] || [ -n "$SUDO" ] || die "Missing: $*. Install them, or run as root / with sudo available."
-  if has apt-get; then $SUDO apt-get update && $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y "$@"
+  if has apt-get; then $SUDO apt-get update && $SUDO apt-get install -y "$@"
   elif has dnf; then $SUDO dnf install -y "$@"
   elif has yum; then $SUDO yum install -y "$@"
   elif has pacman; then $SUDO pacman -S --needed --noconfirm "$@"
@@ -46,11 +51,6 @@ if ! has aws; then
   say "Installing the AWS CLI"
   if has apk; then install_pkgs aws-cli
   else
-    case $(uname -m) in
-      x86_64|aarch64) ;;
-      *) die "No official AWS CLI installer for $(uname -m). Install AWS CLI v2 yourself, then run this again." ;;
-    esac
-    [ "$(id -u)" -eq 0 ] || [ -n "$SUDO" ] || die "Installing the AWS CLI needs root. Use sudo or install it yourself."
     TMP=$(mktemp -d)
     curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-$(uname -m).zip" -o "$TMP/cli.zip"
     unzip -q "$TMP/cli.zip" -d "$TMP"
@@ -59,6 +59,30 @@ if ! has aws; then
   fi
 fi
 has aws || die "AWS CLI not found. Open a new terminal and run this again."
+
+say "Checking the code before deploying"
+# Syntax check of every Python file (needs nothing installed)
+python3 - backend/app/*.py lambda/handler.py <<'PY' || die "Syntax error in the file above. Fix it, then run this again."
+import ast, sys
+bad = 0
+for f in sys.argv[1:]:
+    try:
+        ast.parse(open(f, encoding="utf-8").read(), f)
+    except SyntaxError as e:
+        print(f"  {f}, line {e.lineno}: {e.msg}")
+        bad = 1
+sys.exit(bad)
+PY
+# Full import check of the web app (only when its libraries are installed on this computer)
+if python3 -c 'import fastapi, boto3, jwt, pydantic' >/dev/null 2>&1; then
+  if ! ERR=$(cd backend && PYTHONDONTWRITEBYTECODE=1 TABLE=check JWT_SECRET=check AWS_DEFAULT_REGION=us-east-1 python3 -c 'import app.main' 2>&1); then
+    printf '%s\n' "$ERR" >&2
+    die "backend/app/main.py does not start. Fix the error above, then run this again."
+  fi
+  echo "  Code OK"
+else
+  echo "  Syntax OK ${DIM}(pip install -r backend/requirements.txt for a full start-up check)${RST}"
+fi
 
 say "Checking AWS sign-in"
 if ! aws sts get-caller-identity >/dev/null 2>&1; then
@@ -156,11 +180,6 @@ u.urlopen(u.Request(os.environ["URL"] + "/api/login", body, {"Content-Type": "ap
   then LOGIN="tested, works"; else LOGIN="FAILED, run this script again"; fi
 fi
 
-CODES=$(aws dynamodb get-item --table-name "$TABLE" --key '{"pk":{"S":"CONFIG"},"sk":{"S":"codes"}}' \
-  --query 'Item.[organizer.S,admin.S]' --output text 2>/dev/null || true)
-ORG_CODE=$(printf '%s' "$CODES" | cut -f1); ADM_CODE=$(printf '%s' "$CODES" | cut -f2)
-case $ORG_CODE in ""|None) ORG_CODE="see the Team tab after you sign in"; ADM_CODE="$ORG_CODE" ;; esac
-
 ALERTS="off (no email given)"
 if [ -n "$EMAIL" ]; then
   SUB=$(aws sns list-subscriptions-by-topic --topic-arn "$TOPIC" --query "Subscriptions[?Endpoint=='$EMAIL'].SubscriptionArn" --output text 2>/dev/null || true)
@@ -170,34 +189,55 @@ if [ -n "$EMAIL" ]; then
   esac
 fi
 
+case $LOGIN in
+  "tested, works") LC=$GRN ;;
+  FAILED*) LC=$RED ;;
+  *) LC=$YEL ;;
+esac
+case $ALERTS in
+  off*) AC=$DIM ;;
+  *"NOT confirmed"*) AC=$YEL ;;
+  *) AC=$GRN ;;
+esac
+
 cat <<INFO
 
-============================================================
-  CrowdCompass is deployed
-============================================================
-  Website:        $URL
-  API docs:       $URL/api/docs
-  Username:       admin
-  Password:       $PW   (login $LOGIN)
-  Password file:  $PWFILE
-  Alerts:         $ALERTS
-  Sign-up codes:  organizer  $ORG_CODE
-                  admin      $ADM_CODE
-  Region:         $REGION
-  Account:        $ACCOUNT
-  Stack:          $STACK
-  Server:         $INSTANCE
-  Database:       $TABLE
-  Reports bucket: $REPORTS
-  App logs:       /$STACK/app
-  Alert logs:     /aws/lambda/$STACK-evaluator
+${CYN}      N${RST}
+${CYN}    .-+-.${RST}
+${CYN}  W | ${BOLD}o${RST}${CYN} | E${RST}    ${BOLD}CrowdCompass is deployed${RST}
+${CYN}    '-+-'${RST}      ${DIM}know where the crowd is heading${RST}
+${CYN}      S${RST}
 
-  Open the site with http:// (not https://).
-  AWS charges while this is running. To remove it: sh delete.sh
-============================================================
+${BOLD}${CYN}1. OPEN THE SITE${RST}
+   Website     ${BOLD}$URL${RST}
+   API docs    $URL/api/docs
+   ${DIM}Use http:// (not https://)${RST}
+
+${BOLD}${CYN}2. SIGN IN AS ADMIN (you, the first time)${RST}
+   Username    ${BOLD}admin${RST}
+   Password    ${BOLD}${GRN}$PW${RST}   ${LC}(login $LOGIN)${RST}
+   Saved in    ${DIM}$PWFILE${RST}
+
+${BOLD}${CYN}3. ADD YOUR TEAM${RST}
+   Volunteer   Create account > Volunteer > pick a username and password. No code.
+   Organizer   Create account > Organizer > username, password + organizer code.
+   Admin       Create account > Admin > username, password + admin code.
+   ${YEL}Get the codes:${RST} sign in as admin > ${BOLD}Team${RST} tab > copy the code.
+   ${DIM}Everyone chooses their own username and password. Only "admin" exists by default.${RST}
+
+${BOLD}${CYN}4. ALERTS${RST}
+   Email       ${AC}$ALERTS${RST}
+
+${DIM}   Region $REGION | Account $ACCOUNT | Stack $STACK
+   Server $INSTANCE | Database $TABLE
+   Reports bucket $REPORTS
+   Logs: /$STACK/app and /aws/lambda/$STACK-evaluator${RST}
+
+${YEL}AWS charges while this is running.${RST} To remove everything: ${BOLD}sh delete.sh${RST}
 INFO
+
 if [ "$READY" != yes ]; then
-  echo "WARNING: the website did not answer from this computer yet."
-  echo "Wait a few minutes and open it in your browser, or check the app logs above."
+  printf '\n%sWARNING:%s the website did not answer from this computer yet.\n' "$RED$BOLD" "$RST"
+  echo "Wait a few minutes and open it in your browser, or check the app logs: aws logs tail /$STACK/app --region $REGION --since 1h"
   exit 1
 fi
